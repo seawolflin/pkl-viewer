@@ -13,6 +13,48 @@ import sys
 import os
 import re
 import curses
+import io
+import struct
+
+
+class _Unpicklable:
+    def __init__(self, mod, name, args=None):
+        self._mod = mod
+        self._name = name
+        self._args = args
+
+    def __repr__(self):
+        return f"<{self._mod}.{self._name}>"
+
+
+class _TolerantUnpickler(pickle.Unpickler):
+    def find_class(self, module, name):
+        try:
+            return super().find_class(module, name)
+        except (ModuleNotFoundError, AttributeError, ImportError):
+            return _make_stub(module, name)
+
+
+def _make_stub(module, name):
+    class _Stub:
+        def __init__(self, *a, **kw):
+            pass
+        def __reduce__(self):
+            return (_make_stub, (module, name))
+    _Stub.__module__ = module
+    _Stub.__qualname__ = name
+    _Stub.__name__ = name
+    return _Stub
+
+
+def pkl_load(filepath):
+    with open(filepath, 'rb') as f:
+        try:
+            return _TolerantUnpickler(f).load()
+        except Exception:
+            pass
+    with open(filepath, 'rb') as f:
+        return pickle.load(f)
 
 
 def describe(val, max_repr=80):
@@ -168,8 +210,7 @@ def filter_tree(root, pattern):
 
 def preview_mode(filepath, max_depth=2, max_lines=100):
     """Static preview for yazi."""
-    with open(filepath, 'rb') as f:
-        data = pickle.load(f)
+    data = pkl_load(filepath)
 
     root = PklTree(os.path.basename(filepath), data, depth=0, expanded=True, max_depth=max_depth)
     root.load_children()
@@ -382,8 +423,7 @@ def input_bar(stdscr, prompt, initial=""):
 def interactive_mode(filepath):
     """Interactive curses-based viewer with expand/collapse, search, filter."""
 
-    with open(filepath, 'rb') as f:
-        data = pickle.load(f)
+    data = pkl_load(filepath)
 
     root = PklTree(os.path.basename(filepath), data, depth=0, expanded=True, max_depth=2)
     root.load_children()
@@ -650,7 +690,22 @@ if __name__ == '__main__':
         print("Usage: pkl-viewer <file.pkl> [--preview] [--depth N]")
         sys.exit(1)
 
-    filepath = sys.argv[1]
+    filepath = None
+    skip = False
+    for arg in sys.argv[1:]:
+        if skip:
+            skip = False
+            continue
+        if arg == '--depth':
+            skip = True
+            continue
+        if not arg.startswith('-'):
+            filepath = arg
+            break
+    if filepath is None:
+        print("Usage: pkl-viewer <file.pkl> [--preview] [--depth N]")
+        sys.exit(1)
+
     preview = '--preview' in sys.argv
 
     # Parse depth
