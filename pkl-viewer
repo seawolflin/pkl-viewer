@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Interactive pkl file viewer with tree-structured display.
-Supports expand/collapse nodes, numpy shape display.
+Supports expand/collapse, search, filter, numpy shape display.
 
 Usage:
   pkl-viewer <file.pkl>              # Interactive mode
@@ -11,6 +11,9 @@ Usage:
 import pickle
 import sys
 import os
+import re
+import curses
+
 
 def describe(val, max_repr=80):
     """Describe a value concisely."""
@@ -35,7 +38,7 @@ class PklTree:
     """Tree node for pkl data with expand/collapse state."""
 
     def __init__(self, key, value, depth=0, expanded=None, max_depth=2):
-        self.key = key
+        self.key = str(key)
         self.value = value
         self.depth = depth
         self.max_depth = max_depth
@@ -43,6 +46,17 @@ class PklTree:
         self.expanded = expanded if expanded is not None else (depth < max_depth)
         self.children = []
         self._loaded = False
+        self._match = False  # Whether this node matches search
+
+    def label(self, max_repr=80):
+        """Build display label for this node."""
+        if self.is_container:
+            icon = "\u25bc " if self.expanded else "\u25b6 "
+            desc = describe(self.value, max_repr=max_repr)
+            return f"{icon}{self.key}: {desc}"
+        else:
+            desc = describe(self.value, max_repr=max_repr)
+            return f"  {self.key}: {desc}"
 
     def load_children(self):
         if self._loaded:
@@ -55,39 +69,9 @@ class PklTree:
             for i, v in enumerate(self.value):
                 self.children.append(PklTree(f"[{i}]", v, self.depth + 1, max_depth=self.max_depth))
 
-    def count_visible(self):
-        """Count visible lines for rendering."""
-        if not self.is_container or not self.expanded:
-            return 1
-        self.load_children()
-        return 1 + sum(c.count_visible() for c in self.children)
-
-    def render(self, lines, prefix="", is_last=True):
-        """Render this node and children into lines list."""
-        connector = "└── " if is_last else "├── "
-        if self.depth == 0:
-            connector = ""
-
-        # Build label
-        if self.is_container:
-            icon = "▼ " if self.expanded else "▶ "
-            desc = describe(self.value)
-            label = f"{prefix}{connector}{icon}{self.key}: {desc}"
-        else:
-            desc = describe(self.value)
-            label = f"{prefix}{connector}{self.key}: {desc}"
-
-        lines.append(label)
-
-        if self.is_container and self.expanded:
-            self.load_children()
-            child_prefix = prefix + ("    " if is_last else "│   ")
-            for i, child in enumerate(self.children):
-                child.render(lines, child_prefix, i == len(self.children) - 1)
-
 
 def flatten_visible(tree):
-    """Get all visible nodes in order with their depth and expand state."""
+    """Get all visible nodes in order."""
     result = []
 
     def walk(node, row):
@@ -103,23 +87,300 @@ def flatten_visible(tree):
     return result
 
 
+def find_all_matches(root, pattern):
+    """Deep search entire tree (including collapsed nodes). Returns list of matched PklTree nodes."""
+    if not pattern:
+        return []
+    try:
+        regex = re.compile(pattern, re.IGNORECASE)
+    except re.error:
+        return []
+
+    matches = []
+
+    def walk(node):
+        node.load_children()
+        if regex.search(node.key) or regex.search(describe(node.value)):
+            matches.append(node)
+        for child in node.children:
+            walk(child)
+
+    walk(root)
+    return matches
+
+
+def expand_to_node(root, target):
+    """Expand ancestors from root to target, return True if found."""
+    if root is target:
+        return True
+    root.load_children()
+    for child in root.children:
+        if expand_to_node(child, target):
+            root.expanded = True
+            return True
+    return False
+
+
+def filter_tree(root, pattern):
+    """Return filtered visible list: only nodes matching pattern and their ancestors."""
+    if not pattern:
+        return flatten_visible(root)
+    try:
+        regex = re.compile(pattern, re.IGNORECASE)
+    except re.error:
+        return flatten_visible(root)
+
+    # Mark matches
+    def mark_matches(node):
+        node._match = bool(regex.search(node.key) or regex.search(describe(node.value)))
+        node.load_children()
+        for child in node.children:
+            mark_matches(child)
+            if child._match:
+                node._match = True
+
+    mark_matches(root)
+
+    # Collect visible: node itself or any descendant matches
+    result = []
+
+    def walk(node, ancestors):
+        included = node._match
+        if included:
+            for a in ancestors:
+                if a not in result:
+                    result.append(a)
+            result.append(node)
+
+        if node.is_container:
+            node.load_children()
+            if included:
+                node.expanded = True
+            walk_children(node, ancestors + [node] if included else ancestors)
+
+    def walk_children(node, ancestors):
+        for child in node.children:
+            walk(child, ancestors)
+
+    walk(root, [])
+    return result
+
+
 def preview_mode(filepath, max_depth=2, max_lines=100):
     """Static preview for yazi."""
     with open(filepath, 'rb') as f:
         data = pickle.load(f)
 
     root = PklTree(os.path.basename(filepath), data, depth=0, expanded=True, max_depth=max_depth)
+    root.load_children()
     lines = []
-    root.render(lines)
+
+    def render_node(node, prefix="", is_last=True):
+        connector = "\u2514\u2500\u2500 " if is_last else "\u251c\u2500\u2500 "
+        if node.depth == 0:
+            connector = ""
+        indent = prefix + connector
+        label = node.label(max_repr=120)
+        lines.append(f"{indent}{label}")
+        if node.is_container and node.expanded:
+            node.load_children()
+            child_prefix = prefix + ("    " if is_last else "\u2502   ")
+            for i, child in enumerate(node.children):
+                render_node(child, child_prefix, i == len(node.children) - 1)
+
+    render_node(root)
     for line in lines[:max_lines]:
         print(line)
     if len(lines) > max_lines:
-        print(f"... ({len(lines) - max_lines} more lines, press 'cp' to explore)")
+        print(f"... ({len(lines) - max_lines} more lines, press 'ci' to explore)")
 
+
+# ---------- Help overlay ----------
+
+HELP_TEXT = [
+    "",
+    "  NAVIGATION",
+    "    k / \u2191          Move up",
+    "    j / \u2193          Move down",
+    "    h / \u2190          Collapse node",
+    "    l / \u2192 / Space  Expand/toggle node",
+    "    g               Jump to top",
+    "    G               Jump to bottom",
+    "    Ctrl+u          Half page up",
+    "    Ctrl+d          Half page down",
+    "    PgUp / PgDn     Page up/down",
+    "",
+    "  SEARCH",
+    "    /               Start search forward",
+    "    ?               Start search backward",
+    "    n               Next match",
+    "    N               Previous match",
+    "    Enter           (in search) Apply search",
+    "    Esc             (in search) Cancel search",
+    "",
+    "  FILTER",
+    "    f               Start filter mode",
+    "    Enter           (in filter) Apply filter",
+    "    Esc / Ctrl+c    (in filter) Clear filter",
+    "",
+    "  TREE",
+    "    a               Expand all nodes",
+    "    A               Collapse all nodes",
+    "    o               Expand one more depth level",
+    "",
+    "  GENERAL",
+    "    F1 / ?          Toggle this help",
+    "    q / Esc         Quit",
+    "",
+]
+
+
+def safe_addstr(stdscr, y, x, text, attr=0):
+    """curses addstr that won't crash on bottom-right corner."""
+    h, w = stdscr.getmaxyx()
+    if y >= h or x >= w:
+        return
+    text = text[:w - x]
+    if y == h - 1 and x + len(text) >= w:
+        text = text[:w - x - 1]
+    try:
+        stdscr.addstr(y, x, text, attr)
+    except curses.error:
+        pass
+
+
+def show_help(stdscr):
+    """Show scrollable help overlay. j/k/arrow keys scroll, q/Esc closes."""
+    h, w = stdscr.getmaxyx()
+    overlay_w = min(52, w - 4)
+    # Visible content area: use most of the screen
+    visible_h = min(len(HELP_TEXT), h - 4)  # -4 for top/bottom borders + padding
+    overlay_h = visible_h + 2  # +2 for top and bottom border
+    start_y = max(0, (h - overlay_h) // 2)
+    start_x = max(0, (w - overlay_w) // 2)
+
+    scroll = 0
+    max_scroll = max(0, len(HELP_TEXT) - visible_h)
+
+    def render_help():
+        stdscr.clear()
+        # Redraw background content hint (dim)
+        safe_addstr(stdscr, 0, 0, " " * w, curses.A_DIM)
+
+        # Top border with title
+        title = " HELP - pkl-viewer "
+        title_pad = overlay_w - 2 - len(title)
+        title_line = "\u250c" + "\u2500" * (title_pad // 2) + title + "\u2500" * (title_pad - title_pad // 2) + "\u2510"
+        safe_addstr(stdscr, start_y, start_x, title_line, curses.A_BOLD)
+
+        # Content rows
+        for i in range(visible_h):
+            y = start_y + 1 + i
+            line_idx = scroll + i
+            safe_addstr(stdscr, y, start_x, "\u2502", curses.A_DIM)
+            safe_addstr(stdscr, y, start_x + overlay_w - 1, "\u2502", curses.A_DIM)
+            if line_idx < len(HELP_TEXT):
+                safe_addstr(stdscr, y, start_x + 2, HELP_TEXT[line_idx][:overlay_w - 4])
+            else:
+                safe_addstr(stdscr, y, start_x + 2, " " * (overlay_w - 4))
+
+        # Bottom border with scroll indicator
+        if max_scroll > 0:
+            pct = f" {scroll + 1}-{min(scroll + visible_h, len(HELP_TEXT))}/{len(HELP_TEXT)} "
+        else:
+            pct = ""
+        footer_text = " j/k:scroll  q/Esc:close " + pct
+        footer_pad = overlay_w - 2 - len(footer_text)
+        bot_line = "\u2514" + "\u2500" * (footer_pad // 2) + footer_text + "\u2500" * (footer_pad - footer_pad // 2) + "\u2518"
+        safe_addstr(stdscr, start_y + overlay_h - 1, start_x, bot_line, curses.A_DIM)
+
+        stdscr.refresh()
+
+    while True:
+        render_help()
+        key = stdscr.getch()
+        if key in (ord('q'), 27, ord('?'), curses.KEY_F1):  # q/Esc/?/F1 close help
+            break
+        elif key in (ord('j'), curses.KEY_DOWN, ord('\n')):
+            scroll = min(scroll + 1, max_scroll)
+        elif key in (ord('k'), curses.KEY_UP):
+            scroll = max(scroll - 1, 0)
+        elif key == curses.KEY_NPAGE or key == ord('J'):
+            scroll = min(scroll + visible_h, max_scroll)
+        elif key == curses.KEY_PPAGE or key == ord('K'):
+            scroll = max(scroll - visible_h, 0)
+        elif key == ord('g') or key == curses.KEY_HOME:
+            scroll = 0
+        elif key == ord('G') or key == curses.KEY_END:
+            scroll = max_scroll
+        else:
+            break  # Any other key closes help
+
+
+# ---------- Input bar ----------
+
+def input_bar(stdscr, prompt, initial=""):
+    """Show an input bar at the bottom, return entered string or None (cancelled)."""
+    h, w = stdscr.getmaxyx()
+    curses.echo()
+    curses.curs_set(1)
+
+    # Draw input bar
+    bar_y = h - 1
+    safe_addstr(stdscr, bar_y, 0, " " * w, curses.A_REVERSE)
+    safe_addstr(stdscr, bar_y, 0, prompt, curses.A_REVERSE | curses.A_BOLD)
+    stdscr.refresh()
+
+    # Read input
+    input_str = list(initial)
+    pos = len(initial)
+    prompt_len = len(prompt)
+
+    while True:
+        # Render current input
+        display_text = "".join(input_str) + " " * max(0, w - prompt_len - len(input_str) - 1)
+        safe_addstr(stdscr, bar_y, prompt_len, display_text, curses.A_REVERSE)
+        stdscr.move(bar_y, prompt_len + pos)
+        stdscr.refresh()
+
+        key = stdscr.getch()
+
+        if key == ord('\n'):
+            result = "".join(input_str)
+            curses.noecho()
+            curses.curs_set(0)
+            return result
+        elif key in (27, curses.KEY_CANCEL):  # ESC
+            curses.noecho()
+            curses.curs_set(0)
+            return None
+        elif key == curses.KEY_BACKSPACE or key == 127:
+            if pos > 0:
+                input_str.pop(pos - 1)
+                pos -= 1
+        elif key == curses.KEY_DC:  # Delete
+            if pos < len(input_str):
+                input_str.pop(pos)
+        elif key == curses.KEY_LEFT:
+            pos = max(0, pos - 1)
+        elif key == curses.KEY_RIGHT:
+            pos = min(len(input_str), pos + 1)
+        elif key == curses.KEY_HOME or key == ord('\x01'):  # Ctrl+A
+            pos = 0
+        elif key == curses.KEY_END or key == ord('\x05'):  # Ctrl+E
+            pos = len(input_str)
+        elif key == ord('\x15'):  # Ctrl+U - clear
+            input_str = []
+            pos = 0
+        elif 32 <= key < 127:
+            input_str.insert(pos, chr(key))
+            pos += 1
+
+
+# ---------- Interactive mode ----------
 
 def interactive_mode(filepath):
-    """Interactive curses-based viewer with expand/collapse."""
-    import curses
+    """Interactive curses-based viewer with expand/collapse, search, filter."""
 
     with open(filepath, 'rb') as f:
         data = pickle.load(f)
@@ -130,18 +391,64 @@ def interactive_mode(filepath):
 
     cursor = 0
     offset = 0
+    search_pattern = ""
+    search_match_nodes = []  # PklTree nodes that match (deep search)
+    search_idx = -1
+    filter_pattern = ""
+    filtered_mode = False
+    show_help_flag = False
+
+    def get_match_indices():
+        """Map search_match_nodes to their current indices in visible list."""
+        if not search_match_nodes:
+            return []
+        node_set = set(id(n) for n in search_match_nodes)
+        return [i for i, node in enumerate(visible) if id(node) in node_set]
+
+    def do_search(pattern):
+        """Deep search, expand paths, update state."""
+        nonlocal search_match_nodes, search_idx, visible
+        search_match_nodes = find_all_matches(root, pattern)
+        if search_match_nodes:
+            # Expand ancestors for all matches
+            for node in search_match_nodes:
+                expand_to_node(root, node)
+            # Rebuild visible after expanding
+            visible = flatten_visible(root) if not (filtered_mode and filter_pattern) else filter_tree(root, filter_pattern)
+            search_idx = 0
+        else:
+            search_idx = -1
+
+    def rebuild_visible():
+        nonlocal visible, search_idx
+        if filtered_mode and filter_pattern:
+            visible = filter_tree(root, filter_pattern)
+        else:
+            visible = flatten_visible(root)
+        if search_match_nodes and search_idx >= len(search_match_nodes):
+            search_idx = len(search_match_nodes) - 1
 
     def refresh(stdscr):
         nonlocal visible
-        visible = flatten_visible(root)
+        rebuild_visible()
         stdscr.clear()
         h, w = stdscr.getmaxyx()
 
         # Header
         header = f" pkl-viewer: {os.path.basename(filepath)} "
         stdscr.addstr(0, 0, header[:w], curses.A_REVERSE)
-        help_line = " ↑↓:move  Space/Enter:toggle  a:expand all  A:collapse all  q:quit "
-        stdscr.addstr(1, 0, help_line[:w], curses.A_DIM)
+
+        # Status line
+        match_indices = get_match_indices()
+        status_parts = []
+        if search_pattern:
+            match_info = f" [{search_idx + 1}/{len(search_match_nodes)}]" if search_match_nodes else " [no match]"
+            status_parts.append(f"/{search_pattern}{match_info}")
+        if filtered_mode:
+            status_parts.append(f"filter:{filter_pattern}")
+
+        status = " ".join(status_parts) if status_parts else " ?:help  q:quit"
+        stdscr.addstr(1, 0, status[:w], curses.A_DIM)
 
         # Render visible nodes
         display_h = h - 3  # header(2) + footer(1)
@@ -151,29 +458,40 @@ def interactive_mode(filepath):
                 break
             node = visible[idx]
             indent = "  " * node.depth
+            label = node.label(max_repr=w - len(indent) - 4)
+            text = f"{indent}{label}"
 
-            if node.is_container:
-                icon = "▼ " if node.expanded else "▶ "
-                desc = describe(node.value, max_repr=w - len(indent) - 20)
-                text = f"{indent}{icon}{node.key}: {desc}"
-            else:
-                desc = describe(node.value, max_repr=w - len(indent) - 10)
-                text = f"{indent}  {node.key}: {desc}"
-
+            # Truncate
             text = text[:w - 1]
             row = i + 2
-            if idx == cursor:
+
+            # Highlight search matches in text
+            is_search_match = search_pattern and idx in match_indices
+            is_current_match = is_search_match and search_idx >= 0 and search_match_nodes and id(visible[idx]) == id(search_match_nodes[search_idx])
+
+            if idx == cursor and is_current_match:
+                stdscr.addstr(row, 0, text, curses.A_REVERSE | curses.A_BOLD)
+            elif idx == cursor:
                 stdscr.addstr(row, 0, text, curses.A_REVERSE)
+            elif is_current_match:
+                stdscr.addstr(row, 0, text, curses.A_BOLD | curses.A_UNDERLINE)
+            elif is_search_match:
+                stdscr.addstr(row, 0, text, curses.A_BOLD)
             else:
                 stdscr.addstr(row, 0, text)
 
         # Footer
-        footer = f" Line {cursor + 1}/{len(visible)} "
+        parts = [f" {cursor + 1}/{len(visible)} "]
+        if search_pattern and not search_match_nodes:
+            parts.append("Pattern not found")
+        footer = " ".join(parts)
         stdscr.addstr(h - 1, 0, footer[:w], curses.A_DIM)
         stdscr.refresh()
 
     def main(stdscr):
-        nonlocal cursor, offset, visible
+        nonlocal cursor, offset, visible, search_pattern, search_match_nodes, search_idx
+        nonlocal filter_pattern, filtered_mode, show_help_flag
+
         curses.curs_set(0)
         stdscr.keypad(True)
 
@@ -191,8 +509,16 @@ def interactive_mode(filepath):
 
             key = stdscr.getch()
 
-            if key in (ord('q'), 27):  # q or ESC
+            # ---- Help ----
+            if key == curses.KEY_F1 or (key == ord('?') and not search_pattern):
+                show_help(stdscr)
+                continue
+
+            # ---- Quit ----
+            elif key == ord('q'):
                 break
+
+            # ---- Movement ----
             elif key == curses.KEY_UP or key == ord('k'):
                 cursor = max(0, cursor - 1)
             elif key == curses.KEY_DOWN or key == ord('j'):
@@ -201,11 +527,23 @@ def interactive_mode(filepath):
                 cursor = max(0, cursor - display_h)
             elif key == curses.KEY_NPAGE:
                 cursor = min(len(visible) - 1, cursor + display_h)
+            elif key == ord('\x04') or key == ord('J'):  # Ctrl+d / J: half page down
+                cursor = min(len(visible) - 1, cursor + max(1, display_h // 2))
+            elif key == ord('\x15') or key == ord('K'):  # Ctrl+u / K: half page up (Ctrl+u conflicts with clear in input, use only outside input)
+                pass  # Handled below with Ctrl+u
             elif key == curses.KEY_HOME or key == ord('g'):
                 cursor = 0
             elif key == curses.KEY_END or key == ord('G'):
                 cursor = len(visible) - 1
-            elif key in (ord(' '), ord('\n'), curses.KEY_RIGHT):
+
+            # Ctrl+u / Ctrl+d (vim-style half page)
+            elif key == 21:  # Ctrl+u
+                cursor = max(0, cursor - max(1, display_h // 2))
+            elif key == 4:  # Ctrl+d
+                cursor = min(len(visible) - 1, cursor + max(1, display_h // 2))
+
+            # ---- Expand/Collapse ----
+            elif key in (ord(' '), ord('\n'), ord('l'), curses.KEY_RIGHT):
                 node = visible[cursor]
                 if node.is_container:
                     node.expanded = not node.expanded
@@ -213,13 +551,22 @@ def interactive_mode(filepath):
                         node.load_children()
                     visible = flatten_visible(root)
                     cursor = min(cursor, len(visible) - 1)
-            elif key == curses.KEY_LEFT:
+            elif key == ord('h') or key == curses.KEY_LEFT:
                 node = visible[cursor]
                 if node.is_container and node.expanded:
                     node.expanded = False
-                    visible = flatten_visible(root)
+                elif node.depth > 0:
+                    # Move to parent
+                    for i, n in enumerate(visible):
+                        if n == node:
+                            # Find parent
+                            for j in range(i - 1, -1, -1):
+                                if visible[j].depth == node.depth - 1:
+                                    cursor = j
+                                    break
+                            break
             elif key == ord('a'):
-                # Expand all visible
+                # Expand all
                 def expand_all(n):
                     if n.is_container:
                         n.expanded = True
@@ -227,22 +574,73 @@ def interactive_mode(filepath):
                         for c in n.children:
                             expand_all(c)
                 expand_all(root)
-                visible = flatten_visible(root)
             elif key == ord('A'):
                 # Collapse all except root
-                def collapse_all(n):
+                def collapse_recursive(n):
                     if n.is_container:
                         n.expanded = False
-                def collapse_recursive(n):
-                    collapse_all(n)
-                    if n.is_container:
                         n.load_children()
                         for c in n.children:
                             collapse_recursive(c)
                 collapse_recursive(root)
                 root.expanded = True
-                visible = flatten_visible(root)
                 cursor = 0
+            elif key == ord('o'):
+                # Expand one more depth level from current
+                def expand_depth(n, target_depth):
+                    if n.is_container:
+                        n.load_children()
+                        if n.depth < target_depth:
+                            n.expanded = True
+                            for c in n.children:
+                                expand_depth(c, target_depth)
+                expand_depth(root, root.max_depth + 1)
+                root.max_depth += 1
+
+            # ---- Search ----
+            elif key == ord('/'):
+                result = input_bar(stdscr, "/")
+                if result is not None and result.strip():
+                    search_pattern = result.strip()
+                    do_search(search_pattern)
+                    if search_match_nodes:
+                        mi = get_match_indices()
+                        cursor = mi[0] if mi else 0
+                    else:
+                        search_idx = -1
+            elif key == ord('?') and search_pattern:
+                # ? with active search = backward search input
+                pass  # Reserved
+            elif key == ord('n'):
+                if search_match_nodes:
+                    search_idx = (search_idx + 1) % len(search_match_nodes)
+                    mi = get_match_indices()
+                    if mi and search_idx < len(mi):
+                        cursor = mi[search_idx]
+            elif key == ord('N'):
+                if search_match_nodes:
+                    search_idx = (search_idx - 1) % len(search_match_nodes)
+                    mi = get_match_indices()
+                    if mi and search_idx < len(mi):
+                        cursor = mi[search_idx]
+            elif key == 27:  # ESC - clear search
+                search_pattern = ""
+                search_match_nodes = []
+                search_idx = -1
+                filtered_mode = False
+                filter_pattern = ""
+
+            # ---- Filter ----
+            elif key == ord('f'):
+                result = input_bar(stdscr, "filter: ")
+                if result is not None:
+                    if result.strip():
+                        filter_pattern = result.strip()
+                        filtered_mode = True
+                        cursor = 0
+                    else:
+                        filter_pattern = ""
+                        filtered_mode = False
 
     curses.wrapper(main)
 
