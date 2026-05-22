@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""
+Interactive pkl file viewer with tree-structured display.
+Supports expand/collapse nodes, numpy shape display.
+
+Usage:
+  pkl-viewer <file.pkl>              # Interactive mode
+  pkl-viewer <file.pkl> --preview    # Preview mode (for yazi)
+  pkl-viewer <file.pkl> --depth 3    # Limit depth in preview mode
+"""
+import pickle
+import sys
+import os
+
+def describe(val, max_repr=80):
+    """Describe a value concisely."""
+    if hasattr(val, 'shape'):  # numpy array
+        import numpy as np
+        return f"ndarray(shape={val.shape}, dtype={val.dtype})"
+    elif isinstance(val, dict):
+        return f"dict({len(val)} keys)"
+    elif isinstance(val, (list, tuple)):
+        return f"{type(val).__name__}({len(val)})"
+    elif isinstance(val, str):
+        r = repr(val)
+        return r[:max_repr] + '...' if len(r) > max_repr else r
+    elif isinstance(val, float):
+        return f"{val}"
+    else:
+        r = repr(val)
+        return r[:max_repr] + '...' if len(r) > max_repr else r
+
+
+class PklTree:
+    """Tree node for pkl data with expand/collapse state."""
+
+    def __init__(self, key, value, depth=0, expanded=None, max_depth=2):
+        self.key = key
+        self.value = value
+        self.depth = depth
+        self.max_depth = max_depth
+        self.is_container = isinstance(value, (dict, list, tuple)) and len(value) > 0
+        self.expanded = expanded if expanded is not None else (depth < max_depth)
+        self.children = []
+        self._loaded = False
+
+    def load_children(self):
+        if self._loaded:
+            return
+        self._loaded = True
+        if isinstance(self.value, dict):
+            for k, v in self.value.items():
+                self.children.append(PklTree(k, v, self.depth + 1, max_depth=self.max_depth))
+        elif isinstance(self.value, (list, tuple)):
+            for i, v in enumerate(self.value):
+                self.children.append(PklTree(f"[{i}]", v, self.depth + 1, max_depth=self.max_depth))
+
+    def count_visible(self):
+        """Count visible lines for rendering."""
+        if not self.is_container or not self.expanded:
+            return 1
+        self.load_children()
+        return 1 + sum(c.count_visible() for c in self.children)
+
+    def render(self, lines, prefix="", is_last=True):
+        """Render this node and children into lines list."""
+        connector = "└── " if is_last else "├── "
+        if self.depth == 0:
+            connector = ""
+
+        # Build label
+        if self.is_container:
+            icon = "▼ " if self.expanded else "▶ "
+            desc = describe(self.value)
+            label = f"{prefix}{connector}{icon}{self.key}: {desc}"
+        else:
+            desc = describe(self.value)
+            label = f"{prefix}{connector}{self.key}: {desc}"
+
+        lines.append(label)
+
+        if self.is_container and self.expanded:
+            self.load_children()
+            child_prefix = prefix + ("    " if is_last else "│   ")
+            for i, child in enumerate(self.children):
+                child.render(lines, child_prefix, i == len(self.children) - 1)
+
+
+def flatten_visible(tree):
+    """Get all visible nodes in order with their depth and expand state."""
+    result = []
+
+    def walk(node, row):
+        node._row = row
+        result.append(node)
+        if node.is_container and node.expanded:
+            node.load_children()
+            for child in node.children:
+                row = walk(child, row + 1)
+        return row
+
+    walk(tree, 0)
+    return result
+
+
+def preview_mode(filepath, max_depth=2, max_lines=100):
+    """Static preview for yazi."""
+    with open(filepath, 'rb') as f:
+        data = pickle.load(f)
+
+    root = PklTree(os.path.basename(filepath), data, depth=0, expanded=True, max_depth=max_depth)
+    lines = []
+    root.render(lines)
+    for line in lines[:max_lines]:
+        print(line)
+    if len(lines) > max_lines:
+        print(f"... ({len(lines) - max_lines} more lines, press 'cp' to explore)")
+
+
+def interactive_mode(filepath):
+    """Interactive curses-based viewer with expand/collapse."""
+    import curses
+
+    with open(filepath, 'rb') as f:
+        data = pickle.load(f)
+
+    root = PklTree(os.path.basename(filepath), data, depth=0, expanded=True, max_depth=2)
+    root.load_children()
+    visible = flatten_visible(root)
+
+    cursor = 0
+    offset = 0
+
+    def refresh(stdscr):
+        nonlocal visible
+        visible = flatten_visible(root)
+        stdscr.clear()
+        h, w = stdscr.getmaxyx()
+
+        # Header
+        header = f" pkl-viewer: {os.path.basename(filepath)} "
+        stdscr.addstr(0, 0, header[:w], curses.A_REVERSE)
+        help_line = " ↑↓:move  Space/Enter:toggle  a:expand all  A:collapse all  q:quit "
+        stdscr.addstr(1, 0, help_line[:w], curses.A_DIM)
+
+        # Render visible nodes
+        display_h = h - 3  # header(2) + footer(1)
+        for i in range(display_h):
+            idx = offset + i
+            if idx >= len(visible):
+                break
+            node = visible[idx]
+            indent = "  " * node.depth
+
+            if node.is_container:
+                icon = "▼ " if node.expanded else "▶ "
+                desc = describe(node.value, max_repr=w - len(indent) - 20)
+                text = f"{indent}{icon}{node.key}: {desc}"
+            else:
+                desc = describe(node.value, max_repr=w - len(indent) - 10)
+                text = f"{indent}  {node.key}: {desc}"
+
+            text = text[:w - 1]
+            row = i + 2
+            if idx == cursor:
+                stdscr.addstr(row, 0, text, curses.A_REVERSE)
+            else:
+                stdscr.addstr(row, 0, text)
+
+        # Footer
+        footer = f" Line {cursor + 1}/{len(visible)} "
+        stdscr.addstr(h - 1, 0, footer[:w], curses.A_DIM)
+        stdscr.refresh()
+
+    def main(stdscr):
+        nonlocal cursor, offset, visible
+        curses.curs_set(0)
+        stdscr.keypad(True)
+
+        while True:
+            h, _ = stdscr.getmaxyx()
+            display_h = h - 3
+
+            # Adjust offset so cursor is visible
+            if cursor < offset:
+                offset = cursor
+            elif cursor >= offset + display_h:
+                offset = cursor - display_h + 1
+
+            refresh(stdscr)
+
+            key = stdscr.getch()
+
+            if key in (ord('q'), 27):  # q or ESC
+                break
+            elif key == curses.KEY_UP or key == ord('k'):
+                cursor = max(0, cursor - 1)
+            elif key == curses.KEY_DOWN or key == ord('j'):
+                cursor = min(len(visible) - 1, cursor + 1)
+            elif key == curses.KEY_PPAGE:
+                cursor = max(0, cursor - display_h)
+            elif key == curses.KEY_NPAGE:
+                cursor = min(len(visible) - 1, cursor + display_h)
+            elif key == curses.KEY_HOME or key == ord('g'):
+                cursor = 0
+            elif key == curses.KEY_END or key == ord('G'):
+                cursor = len(visible) - 1
+            elif key in (ord(' '), ord('\n'), curses.KEY_RIGHT):
+                node = visible[cursor]
+                if node.is_container:
+                    node.expanded = not node.expanded
+                    if node.expanded:
+                        node.load_children()
+                    visible = flatten_visible(root)
+                    cursor = min(cursor, len(visible) - 1)
+            elif key == curses.KEY_LEFT:
+                node = visible[cursor]
+                if node.is_container and node.expanded:
+                    node.expanded = False
+                    visible = flatten_visible(root)
+            elif key == ord('a'):
+                # Expand all visible
+                def expand_all(n):
+                    if n.is_container:
+                        n.expanded = True
+                        n.load_children()
+                        for c in n.children:
+                            expand_all(c)
+                expand_all(root)
+                visible = flatten_visible(root)
+            elif key == ord('A'):
+                # Collapse all except root
+                def collapse_all(n):
+                    if n.is_container:
+                        n.expanded = False
+                def collapse_recursive(n):
+                    collapse_all(n)
+                    if n.is_container:
+                        n.load_children()
+                        for c in n.children:
+                            collapse_recursive(c)
+                collapse_recursive(root)
+                root.expanded = True
+                visible = flatten_visible(root)
+                cursor = 0
+
+    curses.wrapper(main)
+
+
+if __name__ == '__main__':
+    if len(sys.argv) < 2:
+        print("Usage: pkl-viewer <file.pkl> [--preview] [--depth N]")
+        sys.exit(1)
+
+    filepath = sys.argv[1]
+    preview = '--preview' in sys.argv
+
+    # Parse depth
+    depth = 2
+    for i, arg in enumerate(sys.argv):
+        if arg == '--depth' and i + 1 < len(sys.argv):
+            depth = int(sys.argv[i + 1])
+
+    if preview:
+        preview_mode(filepath, max_depth=depth)
+    else:
+        interactive_mode(filepath)
