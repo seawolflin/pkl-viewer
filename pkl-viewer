@@ -281,6 +281,17 @@ HELP_TEXT = [
     "    A               Collapse all nodes",
     "    o               Expand one more depth level",
     "",
+    "  ARRAY VIEWER",
+    "    v             View ndarray in full-screen",
+    "      j/k         Move cursor / navigate",
+    "      \u2190/\u2192       Nav rows/cols (non-plot dim)",
+    "      [ / ]       Change plot axis",
+    "      w           Toggle data/plot view",
+    "      + / -       Zoom waveform",
+    "      v           Toggle statistics panel",
+    "      Tab         Switch nav dimension (3D+)",
+    "      q / Esc     Return to tree",
+    "",
     "  GENERAL",
     "    F1 / ?          Toggle this help",
     "    q / Esc         Quit",
@@ -430,6 +441,664 @@ def input_bar(stdscr, prompt, initial=""):
             pos += 1
 
 
+# ======================================================================
+# Array Viewer — full-screen ndarray browser with waveform plot
+# ======================================================================
+
+def _fmt_val(v, width=0):
+    """Format a single array element for concise display."""
+    import numpy as np
+    if isinstance(v, (np.floating, float)):
+        if np.isnan(v):
+            return "NaN".rjust(width) if width else "NaN"
+        if np.isinf(v):
+            return ("Inf" if v > 0 else "-Inf").rjust(width) if width else ("Inf" if v > 0 else "-Inf")
+        w = width if width else 0
+        if abs(v) < 0.001 or abs(v) >= 1e6:
+            s = f"{v:.4e}"
+        elif abs(v) >= 1:
+            s = f"{v:.6g}"
+        else:
+            s = f"{v:.6g}"
+        return s.rjust(w) if width else s
+    elif isinstance(v, (np.integer, int)):
+        s = str(v)
+        return s.rjust(width) if width else s
+    elif isinstance(v, np.complexfloating):
+        s = f"({v.real:.4g}+{v.imag:.4g}j)"
+        return s.rjust(width) if width else s
+    elif isinstance(v, np.bool_):
+        s = "T" if v else "F"
+        return s.rjust(width) if width else s
+    s = str(v)
+    if len(s) > 20:
+        s = s[:17] + "..."
+    return s.rjust(width) if width else s
+
+
+def _get_waveform(arr, indices, plot_axis):
+    """Extract 1D slice from arr along plot_axis at given indices."""
+    slices = [slice(None) if i == plot_axis else int(indices[i]) for i in range(arr.ndim)]
+    return arr[tuple(slices)]
+
+
+def _visible_range(cursor_idx, zoom, plot_w, arr_len):
+    """Compute (start, end) of visible data in the waveform."""
+    window = plot_w * zoom
+    half = window // 2
+    start = max(0, cursor_idx - half)
+    end = min(arr_len, start + window)
+    if end == arr_len:
+        start = max(0, arr_len - window)
+    return int(start), int(end)
+
+
+def _halfblock_rows(arr_1d, start, end, zoom, plot_h, plot_w, min_val, max_val):
+    """
+    Render 1D array as half-block characters.
+    Returns list of strings (length=plot_h), each of length=plot_w.
+    """
+    import numpy as np
+    n_pixels = max(1, 2 * plot_h)
+    # grid[row][col] = 0 (empty), 1 (upper), 2 (lower), 3 (both)
+    grid = [[0] * plot_w for _ in range(plot_h)]
+
+    def _set_pixel(row_idx, upper):
+        if row_idx < 0 or row_idx >= plot_h:
+            return
+        if upper:
+            grid[row_idx][col] |= 1
+        else:
+            grid[row_idx][col] |= 2
+
+    n = arr_1d.size
+    for col in range(plot_w):
+        d_start = start + col * zoom
+        d_end = min(n, d_start + zoom)
+        if d_start >= n:
+            break
+        seg = arr_1d[d_start:d_end]
+        seg_min = float(np.nanmin(seg))
+        seg_max = float(np.nanmax(seg))
+
+        def _v2p(v):
+            if np.isnan(v) or np.isinf(v):
+                return n_pixels // 2
+            if max_val > min_val:
+                return int((v - min_val) / (max_val - min_val) * (n_pixels - 1))
+            return n_pixels // 2
+
+        low_px = max(0, min(n_pixels - 1, _v2p(seg_min)))
+        high_px = max(0, min(n_pixels - 1, _v2p(seg_max)))
+        if low_px > high_px:
+            low_px, high_px = high_px, low_px
+
+        # Fill band
+        for px in range(low_px, high_px + 1):
+            r = (n_pixels - 1 - px) // 2
+            u = (n_pixels - 1 - px) % 2 == 0
+            if 0 <= r < plot_h:
+                if u:
+                    grid[r][col] |= 1
+                else:
+                    grid[r][col] |= 2
+
+        # Connection from previous column (zoom=1 only)
+        if zoom == 1 and col > 0 and d_start > 0:
+            prev_px = _v2p(float(arr_1d[d_start - 1]))
+            prev_px = max(0, min(n_pixels - 1, prev_px))
+            step = 1 if high_px > prev_px else -1
+            for px in range(prev_px + step, high_px, step):
+                r = (n_pixels - 1 - px) // 2
+                u = (n_pixels - 1 - px) % 2 == 0
+                if 0 <= r < plot_h:
+                    if u:
+                        grid[r][col] |= 1
+                    else:
+                        grid[r][col] |= 2
+
+    # Map grid to characters
+    CH = [' ', '▀', '▄', '█']  # 0→empty, 1→upper, 2→lower, 3→both
+    return [''.join(CH[grid[r][c]] for c in range(plot_w)) for r in range(plot_h)]
+
+
+def _render_1d_table(arr, scroll, h, w, name):
+    """Render 1D array as a vertical value list. Returns list of display rows."""
+    lines = []
+    lines.append(f" Array: {name}  ({arr.size}, {arr.dtype})")
+    lines.append("")
+    max_idx_w = len(str(arr.size - 1))
+    visible = min(h - 4, arr.size)
+    for i in range(visible):
+        idx = scroll + i
+        if idx >= arr.size:
+            break
+        lines.append(f"  [{idx:>{max_idx_w}}]  {_fmt_val(arr[idx])}")
+    if arr.size > scroll + visible:
+        lines.append(f"  ... ({arr.size - visible} more)")
+    return lines
+
+
+def _render_2d_matrix(arr, scroll_r, scroll_c, h, w, name):
+    """Render 2D array as a matrix grid. Returns list of display rows."""
+    import numpy as np
+    lines = []
+    lines.append(f" Matrix: {name}  ({arr.shape[0]}×{arr.shape[1]}, {arr.dtype})")
+    lines.append("")
+
+    max_row_w = len(str(arr.shape[0] - 1))
+    # Determine column width from a sample
+    sample = arr[scroll_r:min(scroll_r + 20, arr.shape[0]),
+             scroll_c:min(scroll_c + 10, arr.shape[1])]
+    col_w = min(12, max(len(_fmt_val(sample[r, c])) for r in range(sample.shape[0]) for c in range(sample.shape[1])) + 1)
+
+    max_cols = max(2, (w - max_row_w - 4) // (col_w + 1))
+    visible_r = min(h - 4, arr.shape[0] - scroll_r)
+    for i in range(visible_r):
+        r = scroll_r + i
+        vals = []
+        for c in range(scroll_c, min(arr.shape[1], scroll_c + max_cols)):
+            vals.append(_fmt_val(arr[r, c], col_w))
+        line = f"  [{r:>{max_row_w}}]  " + " ".join(vals)
+        if scroll_c + max_cols < arr.shape[1]:
+            line += " ..."
+        lines.append(line)
+    if scroll_r + visible_r < arr.shape[0]:
+        lines.append(f"  ... ({arr.shape[0]} rows total)")
+    return lines
+
+
+def _render_slice_view(arr, indices, scroll_r, scroll_c, h, w, name):
+    """Render 3D+ array as a 2D slice of the last two dims."""
+    lines = []
+    shape_str = "×".join(str(s) for s in arr.shape)
+    idx_str = ",".join(str(int(i)) for i in indices[:-2] if indices)
+    lines.append(f" Slice: {name}  ({shape_str}, {arr.dtype})  [{idx_str}, :, :]")
+    lines.append("")
+
+    # Extract 2D slice
+    slices = list(indices[:-2]) + [slice(None), slice(None)]
+    mat = arr[tuple(slices)]
+
+    max_row_w = len(str(mat.shape[0] - 1))
+    sample = mat[scroll_r:min(scroll_r + 20, mat.shape[0]),
+             scroll_c:min(scroll_c + 10, mat.shape[1])]
+    col_w = min(12, max(len(_fmt_val(sample[r, c])) for r in range(sample.shape[0]) for c in range(sample.shape[1])) + 1)
+
+    max_cols = max(2, (w - max_row_w - 4) // (col_w + 1))
+    visible_r = min(h - 4, mat.shape[0] - scroll_r)
+    for i in range(visible_r):
+        r = scroll_r + i
+        vals = []
+        for c in range(scroll_c, min(mat.shape[1], scroll_c + max_cols)):
+            vals.append(_fmt_val(mat[r, c], col_w))
+        line = f"  [{r:>{max_row_w}}]  " + " ".join(vals)
+        if scroll_c + max_cols < mat.shape[1]:
+            line += " ..."
+        lines.append(line)
+    if scroll_r + visible_r < mat.shape[0]:
+        lines.append(f"  ... ({mat.shape[0]} rows total)")
+    return lines
+
+
+# ======================================================================
+# Array Viewer Main
+# ======================================================================
+
+def array_viewer(stdscr, arr, name):
+    """
+    Full-screen ndarray viewer.
+    Two modes toggleable via 'w': 'data' (table/matrix/slice) and 'plot' (waveform).
+    """
+    import numpy as np
+
+    ndim = arr.ndim
+    shape = arr.shape
+
+    # ---- Guards ----
+    is_complex = np.issubdtype(arr.dtype, np.complexfloating)
+    is_object = arr.dtype == np.object_
+
+    # ---- State ----
+    mode = ('data' if is_complex else 'plot') if ndim == 1 else 'data'
+    plot_axis = max(0, ndim - 1)  # default to last axis
+    indices = [0] * ndim  # current index for each dimension
+    cursor_idx = 0  # position along plot axis (plot mode)
+    zoom = 1  # plot zoom (1 = one data point per column)
+    scroll_r = 0  # data view vertical scroll offset
+    scroll_c = 0  # data view horizontal scroll offset
+    data_csr = 0  # data view cursor row
+    show_stats = False  # toggle stats panel
+    nav_focus = 0  # which non-plot dimension is active for ←→ (3D+ plot mode)
+
+    # ---- Helpers ----
+
+    def _squeeze(val):
+        """Convert 0-d array to scalar."""
+        return val.item() if isinstance(val, np.ndarray) and val.ndim == 0 else val
+
+    def _non_plot_dims():
+        """Return list of dimension indices that are not the plot axis."""
+        return [d for d in range(ndim) if d != plot_axis]
+
+    def _wave_len():
+        """Length of the waveform (size of plot axis)."""
+        return shape[plot_axis]
+
+    def _safe_addstr(y, x, text, attr=0):
+        hh, ww = stdscr.getmaxyx()
+        if y >= hh or x >= ww:
+            return
+        text = text[:ww - x]
+        if y == hh - 1 and x + len(text) >= ww:
+            text = text[:ww - x - 1]
+        try:
+            stdscr.addstr(y, x, text, attr)
+        except curses.error:
+            pass
+
+    def _draw_header(left_text, right_text=""):
+        hh, ww = stdscr.getmaxyx()
+        line = f" {left_text}"
+        if right_text:
+            line = line + " " * max(1, ww - len(line) - len(right_text) - 1) + right_text
+        _safe_addstr(0, 0, line[:ww], curses.A_REVERSE)
+
+    def _draw_status(text):
+        hh, ww = stdscr.getmaxyx()
+        _safe_addstr(hh - 1, 0, text[:ww], curses.A_DIM)
+
+    def _draw_stats_panel(arr_segment):
+        """Draw floating stats box for the visible data segment."""
+        if not show_stats:
+            return
+        import numpy as np
+        hh, ww = stdscr.getmaxyx()
+        seg = np.asarray(arr_segment).ravel()
+        if seg.size == 0:
+            return
+        try:
+            with np.errstate(all='ignore'):
+                stats = [
+                    f"  min:   {_squeeze(np.min(seg)):.6g}",
+                    f"  max:   {_squeeze(np.max(seg)):.6g}",
+                    f"  mean:  {_squeeze(np.mean(seg)):.6g}",
+                    f"  std:   {_squeeze(np.std(seg)):.6g}",
+                    f"  count: {seg.size}",
+                    f"  dtype: {arr.dtype}",
+                ]
+        except Exception:
+            stats = ["  (stats unavailable)"]
+        pw = 22
+        ph = len(stats) + 2
+        sx = max(0, ww - pw - 2)
+        sy = 1
+        for i in range(ph):
+            y = sy + i
+            if y >= hh - 1:
+                break
+            if i == 0:
+                _safe_addstr(y, sx, f"{" Statistics":{pw}}", curses.A_REVERSE)
+            elif i == ph - 1:
+                _safe_addstr(y, sx, " " * pw, curses.A_REVERSE)
+            else:
+                _safe_addstr(y, sx, f" {stats[i - 1]:{pw - 1}}", 0)
+
+    # ---- Data View Rendering ----
+
+    def _render_data():
+        nonlocal scroll_r, scroll_c, data_csr
+        hh, ww = stdscr.getmaxyx()
+
+        # Clamp cursor to valid range
+        if ndim == 1:
+            max_csr = max(0, arr.size - 1)
+        else:
+            max_csr = max(0, shape[-2] - 1)
+        data_csr = max(0, min(max_csr, data_csr))
+
+        # Auto-scroll to keep cursor visible
+        display_h = hh - 4  # header + content + status padding
+        if data_csr < scroll_r:
+            scroll_r = data_csr
+        elif data_csr >= scroll_r + display_h:
+            scroll_r = data_csr - display_h + 1
+
+        def _render_lines(rows):
+            for i, line in enumerate(rows):
+                if i + 1 >= hh - 1:
+                    break
+                # rows[0]=header, rows[1]=blank, rows[2+]=data
+                data_idx = scroll_r + max(0, i - 2)
+                if i >= 2 and data_idx == data_csr:
+                    _safe_addstr(i + 1, 0, line[:ww], curses.A_REVERSE)
+                else:
+                    _safe_addstr(i + 1, 0, line[:ww])
+
+        if ndim <= 2:
+            # 1D table or 2D matrix
+            if ndim == 1:
+                rows = _render_1d_table(arr, scroll_r, hh, ww, name)
+            else:
+                rows = _render_2d_matrix(arr, scroll_r, scroll_c, hh, ww, name)
+            _draw_header(f"Array: {name}  ({'×'.join(str(s) for s in shape)}, {arr.dtype})",
+                         "[w]aveform  q:back")
+            _render_lines(rows)
+            _draw_status(f" j/k:scroll  {'←/→:scroll  ' if ndim == 2 else ''}w:waveform  v:stats  q:back")
+            return
+
+        # 3D+ slice view
+        rows = _render_slice_view(arr, indices, scroll_r, scroll_c, hh, ww, name)
+        _draw_header(f"Array: {name}  ({'×'.join(str(s) for s in shape)}, {arr.dtype})",
+                     "[w]aveform  q:back")
+        _render_lines(rows)
+
+        status = f" dims: {','.join(f'{int(indices[d])}/{shape[d]}' for d in range(ndim - 2))}  |"
+        status += f" j/k:scroll  ←/→:scroll  Tab:nav-dim  w:waveform  v:stats  q:back"
+        _draw_status(status)
+
+    # ---- Plot View Rendering ----
+
+    def _render_plot():
+        nonlocal cursor_idx, zoom, nav_focus
+        hh, ww = stdscr.getmaxyx()
+
+        # Complex/object dtypes cannot be plotted
+        if is_complex or is_object:
+            _draw_header(f"Waveform: {name}  ({'×'.join(str(s) for s in shape)}, {arr.dtype})",
+                         "[w]data  q:back")
+            msg = f"  Waveform plot not supported for {arr.dtype} data."
+            _safe_addstr(hh // 2, max(0, (ww - len(msg)) // 2), msg, curses.A_DIM)
+            _draw_status(" w:data-view  q:back")
+            return
+
+        y_label_w = 10  # " -1.234e5 ┤"
+        plot_w = max(10, ww - y_label_w - 1)
+        plot_h = max(3, hh - 4)
+
+        # Extract waveform
+        waveform = _get_waveform(arr, indices, plot_axis)
+        wf_len = waveform.size
+
+        # Clamp cursor
+        cursor_idx = max(0, min(wf_len - 1, cursor_idx))
+
+        # Data range for y-axis
+        wf_flat = waveform.ravel()
+        if wf_flat.size > 0:
+            if np.all(np.isnan(wf_flat)):
+                min_val, max_val = 0, 1
+            else:
+                min_val = float(np.nanmin(wf_flat))
+                max_val = float(np.nanmax(wf_flat))
+        else:
+            min_val, max_val = 0, 1
+        if max_val == min_val:
+            min_val -= 0.5
+            max_val += 0.5
+
+        # Visible range
+        start, end = _visible_range(cursor_idx, zoom, plot_w, wf_len)
+        visible_data = waveform[start:end]
+
+        # Build plot rows
+        plot_rows = _halfblock_rows(waveform, start, end, zoom, plot_h, plot_w,
+                                     min_val, max_val)
+
+        # Build y-axis labels
+        def _y_label(val):
+            if abs(val) < 0.001 or abs(val) >= 1e6:
+                return f"{val:8.2e}"
+            return f"{val:8.5g}"
+
+        # Header
+        non_plot = _non_plot_dims()
+        nav_parts = []
+        for d in non_plot:
+            if ndim == 2:
+                label = "row" if (d == 0 and plot_axis == 1) or (d == 1 and plot_axis == 0) else "col"
+            else:
+                label = f"dim{d}"
+            nav_parts.append(f"{label}:{int(indices[d])}/{shape[d] - 1}")
+        nav_str = "  ".join(nav_parts) if ndim > 1 else ""
+
+        if ndim == 1:
+            header_info = f"Waveform: {name}  ({wf_len}, {arr.dtype})  zoom:{zoom}x"
+        else:
+            header_info = (f"Waveform: {name}  axis={plot_axis}  "
+                           f"{'  '.join(nav_parts)}  zoom:{zoom}x")
+        _draw_header(header_info, "[w]data  q:back")
+
+        # Plot area
+        plot_top = 1
+        # Title row: min/max
+        _safe_addstr(plot_top, 0, f" {_y_label(max_val)} ┤"[:y_label_w])
+
+        for r in range(plot_h):
+            y = plot_top + 1 + r
+            if y >= hh - 1:
+                break
+            label = f" {_y_label(min_val + (max_val - min_val) * (plot_h - 1 - r) / max(1, plot_h - 1))}"
+            # Only show label on first, middle, and last rows
+            is_label_row = (r == 0 or r == plot_h // 2 or r == plot_h - 1)
+            if is_label_row:
+                left = f"{label:>{y_label_w - 1}}┤"
+            else:
+                left = " " * (y_label_w - 1) + "┤"
+            _safe_addstr(y, 0, left)
+
+            # Draw plot content (split for cursor highlight)
+            content = plot_rows[r] if r < len(plot_rows) else " " * plot_w
+            cursor_col = None
+            if start <= cursor_idx < end:
+                cursor_col = (cursor_idx - start) // zoom
+            if cursor_col is not None and 0 <= cursor_col < len(content):
+                before = content[:cursor_col]
+                at = content[cursor_col]
+                after = content[cursor_col + 1:]
+                _safe_addstr(y, y_label_w, before)
+                _safe_addstr(y, y_label_w + len(before), at, curses.A_REVERSE)
+                _safe_addstr(y, y_label_w + len(before) + 1, after)
+            else:
+                _safe_addstr(y, y_label_w, content[:plot_w])
+
+        # Bottom axis
+        bottom_y = plot_top + 1 + plot_h
+        if bottom_y < hh - 1:
+            _safe_addstr(bottom_y, 0, f" {_y_label(min_val)} ┤"[:y_label_w])
+
+            # Minimap
+            if wf_len > plot_w * zoom:
+                mm_len = plot_w
+                mm_start = int(start / wf_len * mm_len)
+                mm_end = int(end / wf_len * mm_len)
+                mm_line = " " * mm_start + "━" * max(1, mm_end - mm_start) + " " * (mm_len - mm_end)
+                _safe_addstr(bottom_y, y_label_w, mm_line[:plot_w], curses.A_DIM)
+
+        # Cursor value readout at top-right
+        if 0 <= cursor_idx < wf_len:
+            cv = _squeeze(waveform[cursor_idx])
+            readout = f" cursor[{cursor_idx}] = {_fmt_val(cv)} "
+            rx = max(0, ww - len(readout) - 2)
+            _safe_addstr(0, rx, readout, curses.A_BOLD)
+
+        # Status bar
+        val_str = _fmt_val(_squeeze(waveform[cursor_idx])) if 0 <= cursor_idx < wf_len else "?"
+        parts = [f" cursor:{cursor_idx}/{wf_len - 1}  val:{val_str}"]
+
+        # Navigation info for non-plot dimensions
+        if ndim > 1:
+            nav_labels = []
+            for d in non_plot:
+                if ndim == 2:
+                    label = "row" if (d == 0 and plot_axis == 1) or (d == 1 and plot_axis == 0) else "col"
+                else:
+                    label = f"dim{d}"
+                nav_labels.append(f"{label}:{int(indices[d])}/{shape[d] - 1}")
+            nav_dirs = "←→" if len(non_plot) == 1 else "←→Tab"
+            parts.append(f"  [{', '.join(nav_labels)}]")
+            parts.append(f"  |  [/]axis  j/k:cursor  {nav_dirs}:nav  +/-:zoom  w:data  v:stats  q:back")
+        else:
+            parts.append("  |  j/k:cursor  +/-:zoom  w:data  v:stats  q:back")
+        _draw_status("".join(parts))
+
+        # Stats overlay
+        if show_stats and visible_data.size > 0:
+            _draw_stats_panel(visible_data)
+
+    # ---- Main Event Loop ----
+
+    while True:
+        stdscr.clear()
+        hh, ww = stdscr.getmaxyx()
+
+        if mode == 'data':
+            _render_data()
+        else:
+            _render_plot()
+
+        stdscr.refresh()
+        key = stdscr.getch()
+
+        # ---- Global keys ----
+        if key == ord('q') or (key == 27 and mode == 'plot'):
+            break
+        elif key == 27 and mode == 'data':
+            # Esc in data view: toggle to plot
+            if ndim != 1:
+                mode = 'plot'
+            continue
+
+        # ---- Mode switch ----
+        elif key == ord('w'):
+            if ndim == 1:
+                mode = 'plot' if mode == 'data' else 'data'
+            elif ndim >= 2:
+                # Sync data-view cursor into indices before switching
+                if mode == 'data':
+                    indices[0] = min(data_csr, shape[0] - 1)
+                    if ndim >= 2:
+                        indices[1] = min(scroll_c, shape[1] - 1)
+                mode = 'data' if mode == 'plot' else 'plot'
+                if mode == 'plot':
+                    zoom = 1
+                    cursor_idx = min(indices[plot_axis], shape[plot_axis] - 1)
+            continue
+
+        # ---- Stats toggle ----
+        elif key == ord('v'):
+            show_stats = not show_stats
+            continue
+
+        # ============================================================
+        # DATA VIEW keys
+        # ============================================================
+        if mode == 'data':
+            # Tab: cycle which higher dim to navigate (3D+)
+            if key == ord('\t') and ndim > 2:
+                nav_focus = (nav_focus - 1) % max(1, ndim - 2)
+                continue
+
+            # Total rows based on current view
+            if ndim == 1:
+                total = arr.size
+            elif ndim == 2:
+                total = shape[0]
+            else:
+                total = shape[-2]
+
+            if key == ord('j') or key == curses.KEY_DOWN:
+                data_csr = min(data_csr + 1, max(0, total - 1))
+                if ndim == 2:
+                    indices[0] = data_csr
+            elif key == ord('k') or key == curses.KEY_UP:
+                data_csr = max(0, data_csr - 1)
+                if ndim == 2:
+                    indices[0] = data_csr
+            elif key == curses.KEY_LEFT or key == ord('h'):
+                if ndim > 2:
+                    indices[nav_focus] = max(0, indices[nav_focus] - 1)
+                else:
+                    scroll_c = max(0, scroll_c - 1)
+            elif key == curses.KEY_RIGHT or key == ord('l'):
+                if ndim > 2:
+                    indices[nav_focus] = min(shape[nav_focus] - 1, indices[nav_focus] + 1)
+                else:
+                    scroll_c = scroll_c + 1
+            elif key == ord('g') or key == curses.KEY_HOME:
+                data_csr = 0
+                scroll_c = 0
+                if ndim == 2:
+                    indices[0] = 0
+                elif ndim > 2:
+                    for d in range(ndim - 2):
+                        indices[d] = 0
+            elif key == ord('G') or key == curses.KEY_END:
+                data_csr = max(0, total - 1)
+
+            continue
+
+        # ============================================================
+        # PLOT VIEW keys
+        # ============================================================
+
+        # Cycle plot axis
+        if key == ord('[') or key == ord(']'):
+            old_axis = plot_axis
+            if key == ord(']'):
+                plot_axis = (plot_axis + 1) % ndim
+            else:
+                plot_axis = (plot_axis - 1) % ndim
+            # Save/restore indices
+            indices[old_axis] = cursor_idx
+            cursor_idx = min(indices[plot_axis], shape[plot_axis] - 1)
+            # Reset zoom
+            zoom = 1
+            continue
+
+        # Cursor movement along plot axis
+        if key == ord('j') or key == curses.KEY_DOWN:
+            cursor_idx = min(cursor_idx + 1, _wave_len() - 1)
+        elif key == ord('k') or key == curses.KEY_UP:
+            cursor_idx = max(0, cursor_idx - 1)
+        elif key == ord('g') or key == curses.KEY_HOME:
+            cursor_idx = 0
+        elif key == ord('G') or key == curses.KEY_END:
+            cursor_idx = _wave_len() - 1
+
+        # Page up/down
+        elif key == curses.KEY_NPAGE:
+            cursor_idx = min(cursor_idx + max(1, _wave_len() // 20), _wave_len() - 1)
+        elif key == curses.KEY_PPAGE:
+            cursor_idx = max(0, cursor_idx - max(1, _wave_len() // 20))
+
+        # Zoom
+        elif key == ord('=') or key == ord('+'):
+            zoom = max(1, zoom // 2)
+        elif key == ord('-') or key == ord('_'):
+            _hw, _ww = stdscr.getmaxyx()
+            _pw = max(10, _ww - 11)
+            zoom = min(max(1, _wave_len() // max(1, _pw)), zoom * 2)
+
+        # Navigation dimension control
+        elif key == ord('\t'):  # Tab — switch nav focus (3D+)
+            if ndim >= 3:
+                nav_focus = (nav_focus + 1) % len(_non_plot_dims())
+        elif key == curses.KEY_LEFT or key == ord('h'):
+            non_plot = _non_plot_dims()
+            if non_plot:
+                d = non_plot[min(nav_focus, len(non_plot) - 1)]
+                indices[d] = max(0, indices[d] - 1)
+        elif key == curses.KEY_RIGHT or key == ord('l'):
+            non_plot = _non_plot_dims()
+            if non_plot:
+                d = non_plot[min(nav_focus, len(non_plot) - 1)]
+                indices[d] = min(shape[d] - 1, indices[d] + 1)
+
+    # ---- Exit ----
+    return
+
+
 # ---------- Interactive mode ----------
 
 def interactive_mode(filepath):
@@ -499,7 +1168,7 @@ def interactive_mode(filepath):
         if filtered_mode:
             status_parts.append(f"filter:{filter_pattern}")
 
-        status = " ".join(status_parts) if status_parts else " ?:help  q:quit"
+        status = " ".join(status_parts) if status_parts else " ?:help  v:view  q:quit"
         stdscr.addstr(1, 0, status[:w], curses.A_DIM)
 
         # Render visible nodes
@@ -693,6 +1362,17 @@ def interactive_mode(filepath):
                     else:
                         filter_pattern = ""
                         filtered_mode = False
+
+            # ---- Array Viewer ----
+            elif key == ord('v'):
+                node = visible[cursor]
+                if hasattr(node.value, 'shape') and node.value.ndim > 0:
+                    arr = node.value
+                    array_viewer(stdscr, arr, node.key)
+                    # After returning, restore state
+                    stdscr.clear()
+                    curses.curs_set(0)
+                    # Refresh happens on next loop iteration
 
     curses.wrapper(main)
 
