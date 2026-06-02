@@ -61,7 +61,19 @@ def describe(val, max_repr=80):
     """Describe a value concisely."""
     if hasattr(val, 'shape'):  # numpy array
         import numpy as np
-        return f"ndarray(shape={val.shape}, dtype={val.dtype})"
+        try:
+            flat = np.asarray(val).ravel()
+            if flat.size > 0 and np.issubdtype(flat.dtype, np.number):
+                mean = np.mean(flat)
+                var = np.var(flat)
+                max_val = np.max(flat)
+                min_val = np.min(flat)
+                stats = f", mean={mean:.4g}, var={var:.4g}, max={max_val:.4g}, min={min_val:.4g}"
+            else:
+                stats = ""
+        except Exception:
+            stats = ""
+        return f"ndarray(shape={val.shape}, dtype={val.dtype}{stats})"
     elif isinstance(val, dict):
         return f"dict({len(val)} keys)"
     elif isinstance(val, (list, tuple)):
