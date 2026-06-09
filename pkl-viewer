@@ -738,7 +738,7 @@ def array_viewer(stdscr, arr, name):
             if y >= hh - 1:
                 break
             if i == 0:
-                _safe_addstr(y, sx, f"{" Statistics":{pw}}", curses.A_REVERSE)
+                _safe_addstr(y, sx, f'{" Statistics":{pw}}', curses.A_REVERSE)
             elif i == ph - 1:
                 _safe_addstr(y, sx, " " * pw, curses.A_REVERSE)
             else:
